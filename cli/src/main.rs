@@ -1,8 +1,23 @@
 use check_if_email_exists::{
-	check_email, smtp::verif_method::VerifMethod, CheckEmailInputBuilder, CheckEmailInputProxy,
+	check_email,
+	smtp::verif_method::{EverythingElseVerifMethod, VerifMethod, YahooVerifMethod},
+	CheckEmailInputBuilder, CheckEmailInputProxy,
 };
 use clap::Parser;
 use once_cell::sync::Lazy;
+
+/// Select how to verify Yahoo email addresses.
+#[derive(clap::ArgEnum, Clone, Debug)]
+pub enum YahooVerifMethodArg {
+	/// Use Yahoo's signup-validation endpoint to check if an email exists.
+	Api,
+	/// Use Yahoo's password recovery page, via a local WebDriver (e.g.
+	/// chromedriver listening on http://localhost:9515), to check if an
+	/// email exists.
+	Headless,
+	/// Use Yahoo's SMTP servers to check if an email exists.
+	Smtp,
+}
 
 /// CLI options of this binary.
 #[derive(Parser, Debug)]
@@ -47,6 +62,10 @@ pub struct Cli {
 	#[clap(long, env, parse(try_from_str))]
 	pub haveibeenpwned_api_key: Option<String>,
 
+	/// Select how to verify Yahoo email addresses: api, headless or smtp.
+	#[clap(long, arg_enum, env, default_value = "headless")]
+	pub yahoo_verif_method: YahooVerifMethodArg,
+
 	/// The email to check.
 	pub to_email: String,
 }
@@ -70,7 +89,7 @@ async fn main() -> Result<(), anyhow::Error> {
 			password: CONF.proxy_password.clone(),
 			timeout_ms: None,
 		});
-	let verif_method = VerifMethod::new_with_same_config_for_all(
+	let mut verif_method = VerifMethod::new_with_same_config_for_all(
 		proxy,
 		CONF.hello_name.clone(),
 		CONF.from_email.clone(),
@@ -78,6 +97,13 @@ async fn main() -> Result<(), anyhow::Error> {
 		None,
 		1,
 	);
+	verif_method.yahoo = match CONF.yahoo_verif_method {
+		YahooVerifMethodArg::Api => YahooVerifMethod::Api,
+		YahooVerifMethodArg::Headless => YahooVerifMethod::Headless,
+		YahooVerifMethodArg::Smtp => match &verif_method.everything_else {
+			EverythingElseVerifMethod::Smtp(cfg) => YahooVerifMethod::Smtp(cfg.clone()),
+		},
+	};
 
 	let mut input = CheckEmailInputBuilder::default();
 	let input = input
