@@ -1,3 +1,4 @@
+mod aws_login;
 mod intercom;
 mod report;
 mod secrets;
@@ -81,13 +82,21 @@ pub struct Cli {
 	#[clap(long, arg_enum, env, default_value = "api")]
 	pub yahoo_verif_method: YahooVerifMethodArg,
 
-	/// AWS profile used to check the SES suppression list (e.g. an SSO profile).
-	#[clap(long, env = "AWS_PROFILE")]
-	pub aws_profile: Option<String>,
+	/// AWS profile used to check the SES suppression list.
+	#[clap(long, env = "AWS_PROFILE", default_value = "email-supertool")]
+	pub aws_profile: String,
 
 	/// AWS region of the SES account.
 	#[clap(long, default_value = "us-east-1")]
 	pub aws_region: String,
+
+	/// Sign in to AWS in the browser now, even if a session is active.
+	#[clap(long)]
+	pub aws_login: bool,
+
+	/// Skip the SES suppression list check (and AWS sign-in).
+	#[clap(long)]
+	pub no_ses: bool,
 
 	/// Read emails from a file, one per line (use - for stdin).
 	#[clap(long, short = 'f')]
@@ -130,10 +139,51 @@ fn collect_emails() -> anyhow::Result<Vec<String>> {
 				.map(str::to_string),
 		);
 	}
-	if emails.is_empty() {
-		anyhow::bail!("no email given: pass one or more emails, or --file <path>");
-	}
 	Ok(emails)
+}
+
+fn interactive() -> bool {
+	std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// A ready SES client, or why the SES check can't run. Signs in through the
+/// browser when there's no active session and someone is at the terminal.
+async fn setup_ses() -> Result<Ses, String> {
+	let profile = CONF.aws_profile.as_str();
+	let region = CONF.aws_region.as_str();
+	let login_hint = "run `check_if_email_exists --aws-login` to sign in";
+
+	if CONF.aws_login {
+		aws_login::login(profile, region).await?;
+	}
+	let ses = Ses::new(profile, region).await;
+	let err = match ses.check_credentials().await {
+		Ok(()) => return Ok(ses),
+		Err(e) => e,
+	};
+	if CONF.aws_login {
+		return Err(format!(
+			"signed in, but AWS still has no credentials: {err}"
+		));
+	}
+	if !interactive() {
+		return Err(format!(
+			"no active AWS session for profile '{profile}'; {login_hint}"
+		));
+	}
+	if let Err(reason) = aws_login::check_profile(profile) {
+		return Err(format!(
+			"AWS profile '{profile}' has no working credentials ({err}). {reason}"
+		));
+	}
+
+	eprintln!("No active AWS session for profile '{profile}'.");
+	aws_login::login(profile, region).await?;
+	let ses = Ses::new(profile, region).await;
+	ses.check_credentials()
+		.await
+		.map(|()| ses)
+		.map_err(|e| format!("signed in, but AWS still has no credentials: {e}"))
 }
 
 fn build_verif_method() -> VerifMethod {
@@ -168,7 +218,7 @@ fn build_verif_method() -> VerifMethod {
 async fn check_one(
 	email: String,
 	verif_method: VerifMethod,
-	ses: Option<&Ses>,
+	ses: Result<&Ses, &str>,
 	intercom: Option<&Intercom>,
 ) -> anyhow::Result<EmailResult> {
 	let start = Instant::now();
@@ -182,9 +232,9 @@ async fn check_one(
 
 	let ses_lookup = async {
 		match ses {
-			Some(s) => s.lookup(&email).await,
-			None => SesStatus::NotChecked {
-				reason: "no AWS profile set; pass --aws-profile or set AWS_PROFILE".into(),
+			Ok(s) => s.lookup(&email).await,
+			Err(reason) => SesStatus::NotChecked {
+				reason: reason.to_string(),
 			},
 		}
 	};
@@ -216,16 +266,33 @@ async fn main() -> Result<(), anyhow::Error> {
 	tracing_subscriber::fmt::init();
 
 	let emails = collect_emails()?;
+	if emails.is_empty() && !CONF.aws_login {
+		anyhow::bail!("no email given: pass one or more emails, or --file <path>");
+	}
 	let verif_method = build_verif_method();
 
-	let ses = match &CONF.aws_profile {
-		Some(profile) => Some(Ses::new(profile, &CONF.aws_region).await),
-		None => None,
+	let ses = if CONF.no_ses {
+		Err("skipped (--no-ses)".to_string())
+	} else {
+		setup_ses().await
 	};
+	if emails.is_empty() {
+		return match ses {
+			Ok(_) => Ok(()),
+			Err(reason) => Err(anyhow::anyhow!(reason)),
+		};
+	}
 	let intercom = secrets::intercom_token().map(Intercom::new);
 
 	let results: Vec<EmailResult> = stream::iter(emails)
-		.map(|email| check_one(email, verif_method.clone(), ses.as_ref(), intercom.as_ref()))
+		.map(|email| {
+			check_one(
+				email,
+				verif_method.clone(),
+				ses.as_ref().map_err(String::as_str),
+				intercom.as_ref(),
+			)
+		})
 		.buffered(CONF.concurrency.max(1))
 		.collect::<Vec<_>>()
 		.await

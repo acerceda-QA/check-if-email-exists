@@ -233,7 +233,14 @@ fn with_external_rows(mut out: Vec<Row>, r: &EmailResult) -> Vec<Row> {
 			let problems = r.intercom.problems();
 			let n = contacts.len();
 			let found = format!("{n} contact{}", if n == 1 { "" } else { "s" });
-			if problems.is_empty() {
+			let opted_out = r.intercom.contacts_with_opt_outs();
+			if problems.is_empty() && opted_out > 0 {
+				row(
+					Mark::Warn,
+					"Intercom",
+					format!("{found}, {opted_out} opted out of some subscription types"),
+				)
+			} else if problems.is_empty() {
 				row(Mark::Pass, "Intercom", format!("{found}, no email blocks"))
 			} else {
 				row(
@@ -318,6 +325,13 @@ pub fn issues(r: &EmailResult) -> Vec<(Mark, String)> {
 				_ => "This contact unsubscribed in Intercom, so they won't get Intercom email."
 					.to_string(),
 			},
+		));
+	}
+	let opted_out = r.intercom.contacts_with_opt_outs();
+	if opted_out > 0 && r.intercom.problems().is_empty() {
+		out.push((
+			Mark::Warn,
+			format!("{opted_out} Intercom contact{} for this address opted out of specific subscription types, so Intercom messages of those types won't be sent to them. Other email still goes through.", if opted_out == 1 { "" } else { "s" }),
 		));
 	}
 
@@ -560,7 +574,7 @@ pub fn render_summary(results: &[EmailResult], color: bool) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::intercom::IntercomContact;
+	use crate::intercom::{IntercomContact, ListCount};
 
 	fn result(json: &str) -> EmailResult {
 		EmailResult {
@@ -741,9 +755,35 @@ mod tests {
 				unsubscribed_from_emails: true,
 				marked_email_as_spam: false,
 				has_hard_bounced: false,
+				opted_out_subscription_types: ListCount::default(),
 			}],
 		};
 		assert_eq!(can_email(&r).1, "NO, Intercom: unsubscribed from emails");
+	}
+
+	#[test]
+	fn intercom_subscription_opt_out_is_a_warning() {
+		let mut r = with_smtp(
+			"safe",
+			r#"{"can_connect_smtp":true,"has_full_inbox":false,"is_catch_all":false,"is_deliverable":true,"is_disabled":false}"#,
+		);
+		r.intercom = IntercomStatus::Contacts {
+			contacts: vec![IntercomContact {
+				id: "1".into(),
+				role: None,
+				unsubscribed_from_emails: false,
+				marked_email_as_spam: false,
+				has_hard_bounced: false,
+				opted_out_subscription_types: ListCount { total_count: 2 },
+			}],
+		};
+		assert_eq!(can_email(&r).1, "YES");
+		let intercom_row = rows(&r)
+			.into_iter()
+			.find(|row| row.label == "Intercom")
+			.unwrap();
+		assert_eq!(intercom_row.mark, Mark::Warn);
+		assert!(first_issue(&r).contains("opted out of specific subscription types"));
 	}
 
 	#[test]

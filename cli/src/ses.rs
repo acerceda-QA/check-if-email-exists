@@ -19,7 +19,7 @@ pub enum SesStatus {
 
 pub struct Ses {
 	client: aws_sdk_sesv2::Client,
-	profile: String,
+	conf: aws_config::SdkConfig,
 }
 
 impl Ses {
@@ -31,8 +31,22 @@ impl Ses {
 			.await;
 		Self {
 			client: aws_sdk_sesv2::Client::new(&conf),
-			profile: profile.to_string(),
+			conf,
 		}
+	}
+
+	/// Whether the profile currently yields AWS credentials (an active session).
+	pub async fn check_credentials(&self) -> Result<(), String> {
+		use aws_credential_types::provider::ProvideCredentials;
+		let provider = self
+			.conf
+			.credentials_provider()
+			.ok_or("no AWS credentials provider")?;
+		provider
+			.provide_credentials()
+			.await
+			.map(|_| ())
+			.map_err(|e| DisplayErrorContext(&e).to_string())
 	}
 
 	pub async fn lookup(&self, email: &str) -> SesStatus {
@@ -65,9 +79,7 @@ impl Ses {
 				},
 				None => SesStatus::NotChecked {
 					reason: format!(
-						"couldn't reach SES with AWS profile '{}'. If your SSO session expired, run `aws sso login --profile {}`. ({})",
-						self.profile,
-						self.profile,
+						"couldn't reach SES. If your AWS session expired, run `check_if_email_exists --aws-login`. ({})",
 						DisplayErrorContext(&err)
 					),
 				},

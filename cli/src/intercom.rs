@@ -24,6 +24,14 @@ pub struct IntercomContact {
 	pub marked_email_as_spam: bool,
 	#[serde(default)]
 	pub has_hard_bounced: bool,
+	#[serde(default)]
+	pub opted_out_subscription_types: ListCount,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ListCount {
+	#[serde(default)]
+	pub total_count: u64,
 }
 
 impl IntercomContact {
@@ -58,18 +66,53 @@ impl IntercomStatus {
 			_ => Vec::new(),
 		}
 	}
+
+	/// Contacts that opted out of at least one subscription type.
+	pub fn contacts_with_opt_outs(&self) -> usize {
+		match self {
+			IntercomStatus::Contacts { contacts } => contacts
+				.iter()
+				.filter(|c| c.opted_out_subscription_types.total_count > 0)
+				.count(),
+			_ => 0,
+		}
+	}
 }
 
 #[derive(Deserialize)]
 struct SearchResponse {
 	data: Vec<IntercomContact>,
+	#[serde(default)]
+	pages: Option<Pages>,
 }
 
-pub fn parse_search(body: &str) -> Result<Vec<IntercomContact>, String> {
-	serde_json::from_str::<SearchResponse>(body)
-		.map(|r| r.data)
-		.map_err(|e| format!("unexpected Intercom response: {e}"))
+#[derive(Deserialize)]
+struct Pages {
+	#[serde(default)]
+	next: Option<NextPage>,
 }
+
+#[derive(Deserialize)]
+struct NextPage {
+	starting_after: Option<String>,
+}
+
+pub struct SearchPage {
+	pub contacts: Vec<IntercomContact>,
+	pub next: Option<String>,
+}
+
+pub fn parse_search(body: &str) -> Result<SearchPage, String> {
+	let r = serde_json::from_str::<SearchResponse>(body)
+		.map_err(|e| format!("unexpected Intercom response: {e}"))?;
+	Ok(SearchPage {
+		contacts: r.data,
+		next: r.pages.and_then(|p| p.next).and_then(|n| n.starting_after),
+	})
+}
+
+const PER_PAGE: u32 = 150;
+const MAX_PAGES: usize = 20;
 
 pub struct Intercom {
 	client: reqwest::Client,
@@ -93,9 +136,31 @@ impl Intercom {
 	}
 
 	async fn search(&self, email: &str) -> Result<Vec<IntercomContact>, String> {
+		let mut contacts = Vec::new();
+		let mut cursor: Option<String> = None;
+		for _ in 0..MAX_PAGES {
+			let page = self.search_page(email, cursor.as_deref()).await?;
+			contacts.extend(page.contacts);
+			match page.next {
+				Some(next) => cursor = Some(next),
+				None => return Ok(contacts),
+			}
+		}
+		Err(format!(
+			"more than {} Intercom contacts share this email; only the first {} were read",
+			MAX_PAGES * PER_PAGE as usize,
+			contacts.len()
+		))
+	}
+
+	async fn search_page(&self, email: &str, cursor: Option<&str>) -> Result<SearchPage, String> {
+		let mut pagination = serde_json::json!({ "per_page": PER_PAGE });
+		if let Some(c) = cursor {
+			pagination["starting_after"] = serde_json::Value::String(c.to_string());
+		}
 		let body = serde_json::json!({
 			"query": { "field": "email", "operator": "=", "value": email },
-			"pagination": { "per_page": 5 }
+			"pagination": pagination
 		});
 		let res = self
 			.client
@@ -133,17 +198,40 @@ mod tests {
 		let body = r#"{"type":"list","data":[{"type":"contact","id":"abc","role":"user",
 			"email":"a@b.com","unsubscribed_from_emails":true,"marked_email_as_spam":false,
 			"has_hard_bounced":true}],"total_count":1}"#;
-		let contacts = parse_search(body).unwrap();
-		assert_eq!(contacts.len(), 1);
+		let page = parse_search(body).unwrap();
+		assert_eq!(page.contacts.len(), 1);
 		assert_eq!(
-			contacts[0].problems(),
+			page.contacts[0].problems(),
 			vec!["hard bounced", "unsubscribed from emails"]
 		);
+		assert_eq!(page.next, None);
 	}
 
 	#[test]
 	fn parses_empty_result() {
 		let body = r#"{"type":"list","data":[],"total_count":0}"#;
-		assert!(parse_search(body).unwrap().is_empty());
+		assert!(parse_search(body).unwrap().contacts.is_empty());
+	}
+
+	#[test]
+	fn reads_next_page_cursor() {
+		let body = r#"{"type":"list","data":[{"id":"a"}],"total_count":25,
+			"pages":{"type":"pages","next":{"page":2,"starting_after":"WzE3OF0="},"page":1,"per_page":5,"total_pages":5}}"#;
+		assert_eq!(
+			parse_search(body).unwrap().next.as_deref(),
+			Some("WzE3OF0=")
+		);
+	}
+
+	#[test]
+	fn subscription_opt_outs_warn_without_blocking() {
+		let body = r#"{"type":"list","data":[
+			{"id":"a","opted_out_subscription_types":{"type":"list","data":[{"id":"1","type":"subscription"}],"total_count":1}},
+			{"id":"b","opted_out_subscription_types":{"type":"list","data":[],"total_count":0}}]}"#;
+		let status = IntercomStatus::Contacts {
+			contacts: parse_search(body).unwrap().contacts,
+		};
+		assert!(status.problems().is_empty());
+		assert_eq!(status.contacts_with_opt_outs(), 1);
 	}
 }
